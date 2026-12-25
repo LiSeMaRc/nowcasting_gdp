@@ -1,0 +1,17 @@
+[project]
+name = "nowcasting_gdp"
+version = "0.1.0"
+description = "Real-time nowcasts of US GDP growth: DFM, random forest and LSTM"
+requires-python = ">=3.10"
+
+[project.optional-dependencies]
+# Robustness check only (Hopp, 2022a)
+robustness = ["nowcast-lstm>=0.2.7"]
+
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["scripts*"]
