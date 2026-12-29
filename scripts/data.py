@@ -520,10 +520,11 @@ def gdp_growth(levels: pd.Series) -> pd.Series:
 
 def gdp_releases(vintages: pd.DataFrame, quarters: pd.PeriodIndex) -> pd.DataFrame:
     """
-    Growth of each quarter in its first release, its second release and the latest vintage.
+    Growth of each quarter in its first, second and third releases, and in the latest vintage.
 
-    The first release is the first vintage that displays the quarter, the second release is the next vintage. Both
-    levels of a growth rate come from the same vintage. For SINGLE_RELEASE, the only early estimate is used for both.
+    The first release is the first vintage that displays the quarter, the second and third releases are the next two
+    vintages. Both levels of a growth rate come from the same vintage. For SINGLE_RELEASE, the "initial" estimate is
+    used as first and second release, and the next vintage is the third release.
 
     Parameters
     ----------
@@ -535,7 +536,8 @@ def gdp_releases(vintages: pd.DataFrame, quarters: pd.PeriodIndex) -> pd.DataFra
     Returns
     -------
     pd.DataFrame
-        One row per quarter, with columns first_date, second_date, first, second (our target) and latest.
+        One row per quarter, with columns first_date, second_date, third_date, first, second (our target), third
+        and latest.
     """
     df = vintages.dropna(subset=["value"])
     release_dates = df["realtime_start"].drop_duplicates().sort_values()
@@ -544,11 +546,142 @@ def gdp_releases(vintages: pd.DataFrame, quarters: pd.PeriodIndex) -> pd.DataFra
     rows = []
     for quarter in quarters:
         next_dates = release_dates[release_dates >= first_dates[quarter]]
-        first_date = next_dates.iloc[0]
-        second_date = first_date if quarter in SINGLE_RELEASE else next_dates.iloc[1]
-        row = {"quarter": quarter, "first_date": first_date, "second_date": second_date}
-        for name, day in {"first": first_date, "second": second_date, "latest": release_dates.iloc[-1]}.items():
+        positions = [0, 0, 1] if quarter in SINGLE_RELEASE else [0, 1, 2]
+        first, second, third = next_dates.iloc[positions]
+        row = {"quarter": quarter, "first_date": first, "second_date": second, "third_date": third}
+        for name, day in {"first": first, "second": second, "third": third, "latest": release_dates.iloc[-1]}.items():
             levels = snapshot({"GDPC1": df}, day, str(quarter - 1), "Q")["GDPC1"]
             row[name] = gdp_growth(levels)[quarter]
         rows.append(row)
     return pd.DataFrame(rows).set_index("quarter")
+
+#=================================================================
+# DESCRIPTIVE STATISTICS
+#=================================================================
+def publication_delays(vintages: dict[str, pd.DataFrame], first_month: str, last_month: str) -> pd.DataFrame:
+    """
+    Number of days between the end of each month and the first day its value was displayed by ALFRED.
+
+    Parameters
+    ----------
+    vintages : dict of str to pd.DataFrame
+        Output of download_vintages for each monthly series, by ALFRED code.
+    first_month, last_month : str
+        First and last months used, e.g. "2007-01".
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per series, with the median delay and its 10th and 90th percentiles (columns median, p10, p90).
+    """
+    rows = []
+    for series_id, df in vintages.items():
+        first_day = (df.dropna(subset=["value"])
+            .groupby("date")["realtime_start"].min()
+            .to_period("M")
+            .loc[first_month:last_month]
+        )
+        delay = (first_day - first_day.index.to_timestamp(how="end").normalize()).dt.days
+        rows.append({"series": series_id, "median": delay.median(), "p10": delay.quantile(0.1), "p90": delay.quantile(0.9)})
+    return pd.DataFrame(rows).set_index("series")
+
+
+def first_and_latest_growth(vintages: pd.DataFrame, first_month: str, last_month: str) -> pd.DataFrame:
+    """
+    Monthly growth of one series (%), as first published and as displayed today.
+
+    Parameters
+    ----------
+    vintages : pd.DataFrame
+        Output of download_vintages for one monthly series.
+    first_month, last_month : str
+        First and last months, e.g. "2007-01".
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per month, with columns first and latest. Both levels of a growth rate come from the same vintage.
+    """
+    df = vintages.dropna(subset=["value"])
+    first_days = df.groupby("date")["realtime_start"].min().to_period("M")
+    rows = []
+    for month in pd.period_range(first_month, last_month, freq="M"):
+        row = {"period": month}
+        for name, day in {"first": first_days[month], "latest": df["realtime_start"].max()}.items():
+            levels = snapshot({"level": df}, day, str(month - 1))["level"]
+            row[name] = 100 * np.log(levels[month] / levels[month - 1])
+        rows.append(row)
+    return pd.DataFrame(rows).set_index("period")
+
+
+def quarterly_averages(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Average of the three months of each quarter; a quarter with a missing month is missing.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        One column per monthly series, indexed by month (PeriodIndex).
+
+    Returns
+    -------
+    pd.DataFrame
+        Same columns, indexed by quarter (PeriodIndex).
+    """
+    return df.groupby(df.index.asfreq("Q")).agg(lambda values: values.mean(skipna=False))
+
+
+def lead_lag_correlations(indicators: pd.DataFrame, gdp: pd.Series, max_lag: int = 4) -> pd.DataFrame:
+    """
+    Correlation of GDP growth with each indicator, from max_lag quarters earlier to max_lag quarters later.
+
+    Parameters
+    ----------
+    indicators : pd.DataFrame
+        One column per quarterly indicator. All quarters must be present (NaN if excluded).
+    gdp : pd.Series
+        GDP growth, with the same index as indicators.
+    max_lag : int, default 4
+        Maximum number of quarters.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per indicator and one column per shift k: correlation between GDP growth in quarter q and the
+        indicator in quarter q + k. A high correlation for k < 0 means that the indicator moves before GDP.
+    """
+    correlations = {}
+    for k in range(-max_lag, max_lag + 1):
+        correlations[k] = indicators.shift(-k).corrwith(gdp)
+    return pd.DataFrame(correlations)
+
+
+def phase_statistics(indicators: pd.DataFrame, gdp: pd.Series, recession: pd.Series) -> pd.DataFrame:
+    """
+    Correlation and slope between GDP growth and each indicator, in expansions and in recessions.
+
+    Parameters
+    ----------
+    indicators : pd.DataFrame
+        One column per quarterly indicator.
+    gdp : pd.Series
+        GDP growth, with the same index as indicators.
+    recession : pd.Series
+        1 during recessions and 0 otherwise, with the same index as indicators.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per indicator. Slopes are in points of GDP growth for a rise of the indicator by one standard
+        deviation (computed over all quarters), so that they can be compared across indicators.
+    """
+    standardised = (indicators - indicators.mean()) / indicators.std()
+    rows = []
+    for series_id in indicators:
+        row = {"series": series_id}
+        for phase, value in {"expansion": 0, "recession": 1}.items():
+            both = pd.DataFrame({"x": standardised[series_id], "y": gdp})[recession == value].dropna()
+            row[f"corr_{phase}"] = both["x"].corr(both["y"])
+            row[f"slope_{phase}"] = np.polyfit(both["x"], both["y"], 1)[0]
+        rows.append(row)
+    return pd.DataFrame(rows).set_index("series")[["corr_expansion", "corr_recession", "slope_expansion", "slope_recession"]]
