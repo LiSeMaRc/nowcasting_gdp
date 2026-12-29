@@ -7,9 +7,10 @@ This file contains general helpers for the different steps of the projects, to p
 #=================================================================
 from pathlib import Path
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import pandas as pd
 
-from scripts.config import OUTPUT_DIR
+from scripts.config import COLORWAY, OUTPUT_DIR
 
 #=================================================================
 # SAVE RESULTS
@@ -129,3 +130,42 @@ def save_latex_table(
 #=================================================================
 # PLOT RESULTS
 #=================================================================
+def plot_series(df: pd.DataFrame, recessions: pd.Series, title: str, n_cols: int = 3) -> go.Figure:
+    """
+    Plot each column of a table in its own panel, with recessions shaded in grey.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        One column per series, indexed by month (PeriodIndex). Column names are used as panel titles.
+    recessions : pd.Series
+        1 during recessions and 0 otherwise, indexed by month (PeriodIndex).
+    title : str
+        Title of the figure.
+    n_cols : int, default 3
+        Number of panels per row.
+
+    Returns
+    -------
+    go.Figure
+        Figure with one panel per series, each with its own vertical scale.
+    """
+    n_rows = -(-df.shape[1] // n_cols)  # division rounded up
+    fig = make_subplots(rows=n_rows, cols=n_cols, subplot_titles=list(df.columns),
+                        vertical_spacing=0.4 / n_rows, horizontal_spacing=0.06)
+    dates = df.index.to_timestamp()
+    for i, name in enumerate(df.columns):
+        fig.add_trace(
+            go.Scatter(x=dates, y=df[name], name=name, mode="lines", line=dict(color=COLORWAY[0], width=1.2)),
+            row=i // n_cols + 1, col=i % n_cols + 1,
+        )
+
+    # One grey band per recession: consecutive months equal to 1
+    in_recession = recessions.reindex(df.index).fillna(0) == 1
+    for _, months in df.index[in_recession].to_series().groupby((~in_recession).cumsum()[in_recession]):
+        fig.add_vrect(x0=months.iloc[0].start_time, x1=months.iloc[-1].end_time, row="all", col="all",
+                      fillcolor="#8c8c8c", opacity=0.25, line_width=0, layer="below")
+
+    fig.update_xaxes(range=[dates[0], dates[-1]])
+    fig.update_layout(title=title, showlegend=False, height=180 * n_rows + 100)
+    return fig
